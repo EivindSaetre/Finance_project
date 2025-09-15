@@ -7,10 +7,10 @@ Financial_Analysis_*.xlsx
 ~$*.xlsx
 *.tmp
 
-# Data files (if sensitive)
-# Data/*.xlsx
-# Data/*.csv
-Data/61FILRDF01PUBLI20250911XFRAD0CLA000.CSV
+# Data files (large files that shouldn't be in git)
+Data/*.xlsx
+Data/*.csv
+Data/*.CSV
 
 # Python cache
 __pycache__/
