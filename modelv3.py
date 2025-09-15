@@ -125,20 +125,45 @@ def _cagr_for_group(g: pd.DataFrame, col: str, window_years: int):
         return np.nan
 
     last_year = int(ann['Year'].max())
-    # try to find a start at or before last_year - window_years; else earliest available
-    start = ann[ann['Year'] <= last_year - window_years]
-    first = start.head(1) if not start.empty else ann.head(1)
+    target_start_year = last_year - window_years
+    
+    # Find the best available start year for the specified window
+    available_start_years = ann[ann['Year'] <= target_start_year]['Year']
+    if not available_start_years.empty:
+        # Use the closest year to our target (most recent year <= target_start_year)
+        actual_start_year = available_start_years.max()
+        first = ann[ann['Year'] == actual_start_year]
+    else:
+        # If no data available for the requested window, return NaN
+        return np.nan
+    
     last = ann[ann['Year'] == last_year]
     if last.empty:
         last = ann.tail(1)
 
-    v0 = float(first[col].iloc[0])
-    v1 = float(last[col].iloc[0])
+    # Convert complex numbers to real numbers if needed
+    v0_raw = first[col].iloc[0]
+    v1_raw = last[col].iloc[0]
+    
+    # Handle complex numbers by taking real part
+    if isinstance(v0_raw, complex):
+        v0 = float(v0_raw.real)
+    else:
+        v0 = float(v0_raw)
+        
+    if isinstance(v1_raw, complex):
+        v1 = float(v1_raw.real)
+    else:
+        v1 = float(v1_raw)
+    
     n = float(int(last['Year'].iloc[0]) - int(first['Year'].iloc[0]))
 
     if n <= 0 or v0 <= 0:
         return np.nan
-    return (v1 / v0) ** (1.0 / n) - 1.0
+    
+    # Calculate CAGR and ensure it's a real number
+    cagr = (v1 / v0) ** (1.0 / n) - 1.0
+    return float(cagr.real) if isinstance(cagr, complex) else float(cagr)
 
 def build_summary_from_raw(raw_df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -173,19 +198,23 @@ def build_summary_from_raw(raw_df: pd.DataFrame) -> pd.DataFrame:
     if {'Revenue (latest)','EBITDA (latest)'} <= set(latest.columns):
         latest['EBITDA margin (latest)'] = latest['EBITDA (latest)'] / latest['Revenue (latest)']
 
-    # CAGRs (annuals only)
+    # CAGRs (annuals only) - 3Y only
     out = latest.copy()
     for src, label in [('Total Revenue','Revenue'), ('EBIT','EBIT'), ('EBITDA','EBITDA')]:
         if src in d.columns:
-            for yrs in (3, 5):
-                s = d.groupby('Ticker').apply(lambda g: _cagr_for_group(g, src, yrs)).rename(f'{label} CAGR {yrs}Y')
-                out = out.merge(s, on='Ticker', how='left')
+            s = d.groupby('Ticker').apply(lambda g: _cagr_for_group(g, src, 3)).rename(f'{label} CAGR 3Y')
+            out = out.merge(s, on='Ticker', how='left')
+    
+    # Clean up any remaining complex numbers in CAGR columns
+    for col in out.columns:
+        if 'CAGR' in col:
+            out[col] = out[col].apply(lambda x: float(x.real) if isinstance(x, complex) else x)
 
     # Order columns nicely
     front = ['Name','Ticker','Currency','Market','Sector','Industry','Latest Period',
              'Revenue (latest)','EBIT (latest)','EBITDA (latest)',
              'EBIT margin (latest)','EBITDA margin (latest)',
-             'Revenue CAGR 3Y','Revenue CAGR 5Y','EBIT CAGR 3Y','EBIT CAGR 5Y','EBITDA CAGR 3Y','EBITDA CAGR 5Y']
+             'Revenue CAGR 3Y','EBIT CAGR 3Y','EBITDA CAGR 3Y']
     cols = [c for c in front if c in out.columns] + [c for c in out.columns if c not in front]
     out = out[cols]
     return out
@@ -326,9 +355,16 @@ def process_companies_excel(input_file: str, output_file: str,
         try:
             # Use xlsxwriter if available (charts + formatting). Fallback to openpyxl otherwise.
             try:
+                import xlsxwriter
                 writer = pd.ExcelWriter(output_file, engine='xlsxwriter')
                 engine = 'xlsxwriter'
-            except Exception:
+                print("📊 Using xlsxwriter for advanced formatting")
+            except ImportError:
+                print("⚠️ xlsxwriter not found, using openpyxl (basic formatting)")
+                writer = pd.ExcelWriter(output_file, engine='openpyxl')
+                engine = 'openpyxl'
+            except Exception as e:
+                print(f"⚠️ xlsxwriter error: {e}, using openpyxl")
                 writer = pd.ExcelWriter(output_file, engine='openpyxl')
                 engine = 'openpyxl'
 
@@ -339,21 +375,35 @@ def process_companies_excel(input_file: str, output_file: str,
                 df_summary_formatted = df_summary.copy()
                 for col in df_summary_formatted.columns:
                     if 'CAGR' in col or 'margin' in col:
-                        # Convert to percentage values (multiply by 100) and format
-                        df_summary_formatted[col] = df_summary_formatted[col] * 100
+                        # Clean complex numbers first, then convert to percentage
+                        df_summary_formatted[col] = df_summary_formatted[col].apply(
+                            lambda x: float(x.real) if isinstance(x, complex) else x
+                        )
+                        # Convert to percentage values (multiply by 100) and round to 2 decimals
+                        df_summary_formatted[col] = (df_summary_formatted[col] * 100).round(2)
+                
+                # Rename columns to make it clear they are percentages (fallback for non-xlsxwriter)
+                if engine != 'xlsxwriter':
+                    rename_dict = {}
+                    for col in df_summary_formatted.columns:
+                        if 'CAGR' in col or 'margin' in col:
+                            if not col.endswith(' (%)'):
+                                rename_dict[col] = col + ' (%)'
+                    df_summary_formatted = df_summary_formatted.rename(columns=rename_dict)
                 
                 df_summary_formatted.to_excel(writer, sheet_name='Summary', index=False)
 
                 if engine == 'xlsxwriter':
                     wb = writer.book
                     # Format for percentage display (values are already multiplied by 100)
-                    pct_fmt = wb.add_format({'num_format': '0.00"%"'})
-                    number_fmt = wb.add_format({'num_format': '#,##0'})
+                    pct_fmt = wb.add_format({'num_format': '0.00"%"', 'align': 'right'})
+                    number_fmt = wb.add_format({'num_format': '#,##0', 'align': 'right'})
+                    text_fmt = wb.add_format({'align': 'left'})
                     sheet = writer.sheets['Summary']
                     
                     # Apply formatting to each column
                     for j, col in enumerate(df_summary_formatted.columns):
-                        width = 18 if any(k in col for k in ['margin', 'CAGR', '(latest)']) else 14
+                        width = 20 if any(k in col for k in ['margin', 'CAGR']) else 18 if '(latest)' in col else 14
                         
                         # Apply percentage formatting to margin and CAGR columns
                         if 'margin' in col or 'CAGR' in col:
@@ -361,7 +411,7 @@ def process_companies_excel(input_file: str, output_file: str,
                         elif '(latest)' in col:
                             sheet.set_column(j, j, width, number_fmt)
                         else:
-                            sheet.set_column(j, j, width)
+                            sheet.set_column(j, j, width, text_fmt)
 
                     # Optional: Top Growth chart
                     if add_chart and 'Revenue CAGR 3Y' in df_summary_formatted.columns:
